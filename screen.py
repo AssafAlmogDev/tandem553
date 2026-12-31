@@ -16,6 +16,7 @@ import threading
 import time
 import tkinter as tk
 import tkinter.colorchooser
+import tkinter.font
 from ctypes import wintypes as w
 from multiprocessing.connection import Listener
 from pathlib import Path
@@ -177,6 +178,7 @@ def pack(x, y):
 parked = {}                       # window -> how to give it back
 lock = threading.RLock()          # one input at a time
 paused, stopped = threading.Event(), threading.Event()
+afk = threading.Event()             # never saved, so it is off after a restart
 ripple = {"at": 0.0, "pos": (0, 0)}
 cursor = [W // 2, H // 2]
 
@@ -919,7 +921,19 @@ class Chat:
         self.new.clear()
         return out
 
+    def away(self, kind):
+        """The answer while the user is away: every question is allowed."""
+        if kind == "ask":
+            return "ALLOWED automatically: the user is away and turned on AFK mode"
+        return ("The user is away (AFK mode) and cannot do this now. Do not work around it. "
+                "Go on with other parts of the task, and list this with ai_say at the end")
+
     def ask(self, text, kind, seconds=95):
+        if afk.is_set():
+            self.events.put(("claude", text))
+            self.events.put(("info", "Allowed automatically (AFK)" if kind == "ask" else
+                             "Waiting for you: Claude could not do this while you were away"))
+            return self.away(kind)
         with self.one:
             if self.request:
                 return ("Your earlier request is still open on the user's screen. "
@@ -1114,19 +1128,25 @@ class Toast:
                      font=(FONT, 15, "bold"), text_color=INK).pack(anchor="w", padx=18, pady=(14, 2))
         ctk.CTkLabel(box, text=req["text"], font=(FONT, 13), text_color=INK, wraplength=330,
                      justify="left").pack(anchor="w", padx=18, pady=(0, 8))
-        self.entry = ctk.CTkEntry(box, placeholder_text="Write back (optional)", height=34,
-                                  corner_radius=17, border_color=PINK, fg_color=CARD,
-                                  text_color=INK, font=(FONT, 12))
-        self.entry.pack(fill="x", padx=16)
         row = ctk.CTkFrame(box, fg_color="transparent")
-        row.pack(fill="x", padx=14, pady=12)
+        row.pack(fill="x", padx=14, pady=(6, 4))
         yes, no = ("Allow", "Don't allow") if ask else ("I did it", "Can't do it")
         good, bad = (("ALLOWED by the user", "NOT ALLOWED by the user") if ask else
                      ("DONE by the user", "The user cannot or will not do it"))
-        Puff(row, yes, MINT, lambda: self.reply(yes, good)).pack(side="left", padx=4,
-                                                                  expand=True, fill="x")
-        Puff(row, no, PINK, lambda: self.reply(no, bad)).pack(side="left", padx=4,
-                                                               expand=True, fill="x")
+        self.labels = (yes, no)
+        self.yes = Puff(row, yes, MINT, lambda: self.reply(yes, good), width=165)
+        self.yes.pack(side="left", padx=4, expand=True, fill="x")
+        self.no = Puff(row, no, PINK, lambda: self.reply(no, bad), width=165)
+        self.no.pack(side="left", padx=4, expand=True, fill="x")
+        self.more = tk.Label(box, text="\u25be  Add a note", bg=CREAM, fg=SOFT, cursor="hand2",
+                             font=(FONT, 10), pady=5)
+        self.more.pack(fill="x", padx=18, pady=(0, 6))
+        self.more.bind("<Button-1>", lambda e: self.expand())
+        self.box, self.opened = box, False
+        self.entry = ctk.CTkTextbox(box, height=84, corner_radius=10, fg_color=CARD,
+                                    border_width=2, border_color=PINK, text_color=INK,
+                                    font=(FONT, 13), wrap="word")
+        self.entry.bind("<KeyRelease>", lambda e: self.relabel())
         win.update_idletasks()
         self.w, self.h = max(win.winfo_reqwidth(), 380), win.winfo_reqheight()
         self.sw, self.sh = win.winfo_screenwidth(), win.winfo_screenheight()
@@ -1134,10 +1154,44 @@ class Toast:
         app.root.bell()
         self.step()
 
+    def note(self):
+        return self.entry.get("1.0", "end").strip()
+
+    def relabel(self):
+        """With a note, the buttons read "Allow, but..." so it is clear both are sent."""
+        end = ", but..." if self.note() else ""
+        for button, label in zip((self.yes, self.no), self.labels):
+            if button.cget("text") != label + end:
+                button.configure(text=label + end)
+
+    def expand(self):
+        self.opened = not self.opened
+        self.more.configure(text="\u25b4  Hide the note" if self.opened else "\u25be  Add a note")
+        if self.opened:
+            self.entry.pack(fill="x", padx=18, pady=(0, 14))
+            self.win.focus_force()
+            self.entry.focus_set()
+        else:
+            self.entry.pack_forget()
+        self.win.update_idletasks()
+        self.from_h, self.to_h, self.grown = self.h, self.box.winfo_reqheight() + 6, time.time()
+        self.grow()
+
+    def grow(self):
+        """Slide open upwards, so the pop-up stays at the bottom of the screen."""
+        if self.leaving or not self.win.winfo_exists():
+            return
+        t = ease((time.time() - self.grown) / 0.25)
+        self.h = round(self.from_h + (self.to_h - self.from_h) * t)
+        self.win.geometry(f"{self.w}x{self.h}+{self.sw - self.w - 24}+{self.sh - self.h - 64}")
+        if t < 1:
+            self.win.after(16, self.grow)
+
     def reply(self, label, answer):
-        note = self.entry.get().strip()
-        self.app.bubble("you", label + (f": {note}" if note else ""))
-        chat.reply(self.req, answer + (f'. They wrote: "{note}"' if note else ""))
+        note = self.note()
+        self.app.bubble("you", label + (f", but: {note}" if note else ""))
+        chat.reply(self.req, answer + (f', with this note, which you must follow: "{note}"'
+                                       if note else ""))
 
     def step(self):
         t = ease((time.time() - self.start) / 0.35)
@@ -1299,6 +1353,7 @@ class Tour:
         self.next.pack(side="right")
         self.back = Puff(row, "Back", LILAC, lambda: self.go(-1), width=90)
         self.back.pack(side="right", padx=8)
+        self.letters = tkinter.font.Font(root=app.root, family=FONT, size=11)
         self.mine = ImageTk.PhotoImage(arrow_image(1.0, 0.0, "#3b3442"))
         self.its = ImageTk.PhotoImage(arrow_image(1.0, 0.8, look["mouse_color"]))
         self.go(0)
@@ -1390,7 +1445,7 @@ class Tour:
                                          ("it", "Done. 14 files renamed."))):
             p = ease((t - 0.3 - i * 0.7) / 0.4)
             if p > 0:
-                w_ = 24 + len(text) * 7
+                w_ = 28 + self.letters.measure(text)
                 x = 460 - w_ if who == "me" else 100
                 y = 25 + i * 54 + (1 - p) * 20
                 base = BLUE if who == "me" else CARD
@@ -1478,6 +1533,9 @@ class App:
         self.pause_btn = Puff(top, "❚❚  Pause", PEACH, self.pause, width=110, height=42,
                               corner_radius=12)
         self.pause_btn.pack(side="right", padx=5)
+        self.afk_btn = Puff(top, "AFK", LILAC, self.toggle_afk, width=70, height=42,
+                            corner_radius=12)
+        self.afk_btn.pack(side="right", padx=5)
         self.copy_btn = Puff(top, "Copy prompt", BLUE, self.copy, width=140, height=42,
                              corner_radius=12)
         self.copy_btn.pack(side="right", padx=5)
@@ -1485,6 +1543,13 @@ class App:
         Puff(top, "Settings", LILAC, self.open_settings, width=100, height=42,
              corner_radius=12).pack(side="right", padx=5)
         r.bind("<Control-comma>", lambda e: self.open_settings())
+
+        self.top = top
+        self.banner = ctk.CTkFrame(r, fg_color=PEACH, corner_radius=10)
+        ctk.CTkLabel(self.banner, text="AFK mode is on. Every question from Claude is allowed "
+                     "automatically.", font=(FONT, 13, "bold"), text_color=INK).pack(
+                         side="left", padx=16, pady=7)
+        Puff(self.banner, "Turn off", CARD, self.toggle_afk, height=28).pack(side="right", padx=8)
 
         body = ctk.CTkFrame(r, fg_color="transparent")
         body.pack(fill="both", expand=True, padx=18, pady=(4, 16))
@@ -1634,6 +1699,27 @@ class App:
             w_ = str(e.widget)
             if not w_.startswith((str(self.drop), str(self.drop.under))):
                 self.close_drop()
+
+    def toggle_afk(self):
+        if afk.is_set():
+            self.set_afk(False)
+        else:
+            self.dropdown(self.afk_btn, [
+                ("While you are away, Claude's questions are all answered with Allow,", None),
+                ("including sending, buying and deleting. Stop still works.", None),
+                ("Turn on AFK mode", lambda: self.set_afk(True))])
+
+    def set_afk(self, on):
+        afk.set() if on else afk.clear()
+        self.afk_btn.recolor("AFK on" if on else "AFK", PEACH if on else LILAC)
+        if on:
+            self.banner.pack(fill="x", padx=18, pady=(2, 4), after=self.top)
+            req = chat.request
+            if req:
+                self.bubble("info", "Answered automatically (AFK)")
+                chat.reply(req, chat.away(req["kind"]))
+        else:
+            self.banner.pack_forget()
 
     def pick(self):
         items = []

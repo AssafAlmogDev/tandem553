@@ -10,13 +10,14 @@ Let Claude control your Windows PC with **its own mouse, on its own screen**, wh
 - **A separate screen.** Apps and websites that Claude uses open in a live view. You can click and type there too.
 - **Works with minimized apps.** Bring any open or minimized window to Claude's screen, and give it back when you are done.
 - **Chat while it works.** Write to Claude at any time. It reads your message at its next step.
-- **Requests that wait for you.** When Claude needs permission or help, such as signing in, a request appears on your screen and stays until you answer.
+- **Requests that wait for you.** When Claude needs permission or help, such as signing in, a request appears on your screen and stays until you answer. Open the note under the buttons to answer "yes, but..." or "no, but...".
+- **AFK mode.** Leaving the PC? Turn it on and every question from Claude is allowed automatically, until you turn it off or restart the app.
 - **Pause and Stop.** Hold Claude where it is, or end its work.
 - **Settings.** Change the mouse size, glow, color and speed, choose Claude's browser, and write your own rules.
 
 | Requests | Settings |
 |---|---|
-| ![A request asking the user to sign in, with a field to write back](docs/request.png) | ![Settings for the mouse, browser and rules](docs/settings.png) |
+| ![A request to send an email, with a note that turns the answer into yes, but only to Dana](docs/request.png) | ![Settings for the mouse, browser and rules](docs/settings.png) |
 
 ## Why Claude gets a full-size browser
 
@@ -65,6 +66,7 @@ This gives an AI real control of your computer. Please read this part.
 - **Emergency stop for your real mouse:** push it into the top-left corner of the main screen. **Stop** in the app ends everything.
 - Claude sees whatever is on the screens it looks at. Close private things first.
 - The rules, such as asking before sending or deleting, are instructions to the AI. They are not a hard block, so keep an eye on it.
+- **AFK mode allows everything Claude asks for**, including sending, buying and deleting. Use it only for tasks where that is fine.
 - Claude's own app windows cannot be moved to its screen, so it cannot answer its own permission prompts there.
 - Everything runs on your PC. Tandem553 has no server and collects nothing. What Claude looks at goes to the AI service you use.
 
