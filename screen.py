@@ -46,6 +46,7 @@ sig(u, "GetAncestor", w.HWND, w.HWND, w.UINT)
 sig(u, "GetClassNameW", ctypes.c_int, w.HWND, w.LPWSTR, ctypes.c_int)
 sig(u, "GetClassLongW", w.DWORD, w.HWND, ctypes.c_int)
 sig(u, "GetWindowLongW", w.LONG, w.HWND, ctypes.c_int)
+sig(u, "SetWindowLongW", w.LONG, w.HWND, ctypes.c_int, w.LONG)
 sig(u, "GetWindowThreadProcessId", w.DWORD, w.HWND, ctypes.POINTER(w.DWORD))
 sig(u, "IsHungAppWindow", w.BOOL, w.HWND)
 sig(u, "IsZoomed", w.BOOL, w.HWND)
@@ -66,6 +67,10 @@ sig(s.kernel32, "CreateMutexW", w.HANDLE, w.LPVOID, w.BOOL, w.LPCWSTR)
 sig(gdi, "CreateCompatibleDC", w.HDC, w.HDC)
 sig(gdi, "CreateDIBSection", w.HBITMAP, w.HDC, w.LPVOID, w.UINT,
     ctypes.POINTER(ctypes.c_void_p), w.HANDLE, w.DWORD)
+sig(gdi, "StretchBlt", w.BOOL, w.HDC, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+    w.HDC, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, w.DWORD)
+sig(gdi, "SetStretchBltMode", ctypes.c_int, w.HDC, ctypes.c_int)
+sig(gdi, "SetBrushOrgEx", w.BOOL, w.HDC, ctypes.c_int, ctypes.c_int, w.LPVOID)
 sig(gdi, "SelectObject", w.HGDIOBJ, w.HDC, w.HGDIOBJ)
 sig(gdi, "DeleteObject", w.BOOL, w.HGDIOBJ)
 sig(gdi, "DeleteDC", w.BOOL, w.HDC)
@@ -178,6 +183,7 @@ def pack(x, y):
 parked = {}                       # window -> how to give it back
 lock = threading.RLock()          # one input at a time
 paused, stopped = threading.Event(), threading.Event()
+driving = threading.Event()         # the user is working on Claude's screen right now
 afk = threading.Event()             # never saved, so it is off after a restart
 ripple = {"at": 0.0, "pos": (0, 0)}
 cursor = [W // 2, H // 2]
@@ -258,6 +264,11 @@ class BITMAPINFOHEADER(ctypes.Structure):
                 ("d", w.DWORD)]
 
 
+def draws_itself(h):
+    """Off the monitors, only browsers and modern apps keep drawing without being asked."""
+    return cls(h).startswith(("Chrome_", "Mozilla", "ApplicationFrame", "WinUI"))
+
+
 def capture(h):
     fl, ft, fr, fb = full_rect(h)
     cw, ch = fr - fl, fb - ft
@@ -270,9 +281,8 @@ def capture(h):
         gdi.DeleteDC(dc)
         return None
     old = gdi.SelectObject(dc, bmp)
-    # Off the monitors, classic apps only redraw when asked (0). Browsers and modern apps
-    # draw by themselves. Then copy the finished picture (2).
-    if not cls(h).startswith(("Chrome_", "Mozilla", "ApplicationFrame", "WinUI")):
+    # Classic apps are asked to redraw first (0). Then copy the finished picture (2).
+    if not draws_itself(h):
         u.PrintWindow(h, dc, 0)
     ok = u.PrintWindow(h, dc, 2)
     raw = ctypes.string_at(bits, cw * ch * 4) if ok else None
@@ -337,10 +347,71 @@ def compose(arrow=True):
     return img
 
 
+class Live:
+    """The live picture for the app window. Windows does the shrinking, which is much faster,
+    and the drawing surfaces are kept between pictures."""
+
+    def __init__(self):
+        self.made = {}             # name -> (size, dc, bitmap, bits)
+
+    def surface(self, name, cw, ch):
+        old = self.made.get(name)
+        if old and old[0] == (cw, ch):
+            return old[1], old[3]
+        self.drop(name)
+        dc, bits = gdi.CreateCompatibleDC(None), ctypes.c_void_p()
+        head = BITMAPINFOHEADER(40, cw, -ch, 1, 32)
+        bmp = gdi.CreateDIBSection(dc, ctypes.byref(head), 0, ctypes.byref(bits), None, 0)
+        if not bmp:
+            gdi.DeleteDC(dc)
+            raise MemoryError("No room for the picture")
+        gdi.SelectObject(dc, bmp)
+        self.made[name] = ((cw, ch), dc, bmp, bits)
+        return dc, bits
+
+    def drop(self, name):
+        old = self.made.pop(name, None)
+        if old:
+            gdi.DeleteDC(old[1])
+            gdi.DeleteObject(old[2])
+
+    def picture(self, size):
+        vw, vh = size
+        dst, bits = self.surface("view", vw, vh)
+        r, g, b = ImageColor.getrgb(EMPTY)
+        ctypes.memmove(bits, bytes((b, g, r, 0)) * (vw * vh), vw * vh * 4)
+        gdi.SetStretchBltMode(dst, 4)
+        gdi.SetBrushOrgEx(dst, 0, 0, None)
+        show, covered = [], False
+        for h in top_windows():            # front to back, until one covers everything
+            if covered or not inside(h) or cloaked(h):
+                continue
+            show.append(h)
+            l, t, r, b = rect(h)
+            covered = l <= OX and t <= OY and r >= OX + W and b >= OY + H
+        for h in reversed(show):
+            fl, ft, fr, fb = full_rect(h)
+            cw, ch = fr - fl, fb - ft
+            if cw <= 0 or ch <= 0 or cw * ch > 40_000_000 or u.IsHungAppWindow(h):
+                continue
+            src, _ = self.surface(h, cw, ch)
+            if not draws_itself(h):
+                u.PrintWindow(h, src, 0)
+            if not u.PrintWindow(h, src, 2):
+                continue
+            l, t, r, b = rect(h)
+            x, y = round((l - OX) * vw / W), round((t - OY) * vh / H)
+            gdi.StretchBlt(dst, x, y, round((r - OX) * vw / W) - x, round((b - OY) * vh / H) - y,
+                           src, l - fl, t - ft, r - l, b - t, 0xCC0020)
+        gdi.GdiFlush()
+        for name in [n for n in self.made if n != "view" and n not in show]:
+            self.drop(name)
+        return ctypes.string_at(bits, vw * vh * 4)
+
+
 # ------------------------------------------------------------ input
 BTN = {"left": (0x201, 0x202, 0x203, 1), "right": (0x204, 0x205, 0x206, 2),
        "middle": (0x207, 0x208, 0x209, 16)}
-last_target = None
 
 
 def window_at(x, y):
@@ -380,9 +451,9 @@ class Pointer:
     def __init__(self):
         self.held = None
         self.last = (0, 0, 0, "")
+        self.target = None         # where this one types
 
     def down(self, x, y, button="left", mods=0):
-        global last_target
         self.held = None
         top = window_at(x, y)
         if not top:
@@ -418,7 +489,8 @@ class Pointer:
         double = (now - lt < 0.4 and abs(lx - x) < 4 and abs(ly - y) < 4 and lb == button
                   and u.GetClassLongW(h, -26) & 8)
         self.last = (0, 0, 0, "") if double else (x, y, now, button)
-        last_target = h
+        self.target = h
+        acted(h)
         pos = client(h, x, y)
         post(h, 0x200, mods, pos)
         post(h, dbl if double else dn, mk | mods, pos)
@@ -445,9 +517,16 @@ class Pointer:
         i = u.MenuItemFromPoint(None, menu, w.POINT(OX + x, OY + y)) if menu else -1
         if i < 0:
             return "No menu item there"
+        acted(h)
         post(h, 0x1E5, i)
         post(h, 0x100, 0x0D, 1)
         return "Chose a menu item"
+
+    def hover(self, x, y):
+        top = window_at(x, y)
+        if top and cls(top) != "#32768":
+            h = child_at(top, x, y)
+            post(h, 0x200, 0, client(h, x, y))
 
     def move(self, x, y):
         if not self.held:
@@ -465,7 +544,8 @@ class Pointer:
         self.held = None
 
 
-def focus_target():
+def focus_target(who):
+    last_target = who.target
     if not last_target or not u.IsWindow(last_target):
         raise RuntimeError("Click where to type first (ai_click)")
     info = GUITHREADINFO(cbSize=ctypes.sizeof(GUITHREADINFO))
@@ -477,20 +557,21 @@ def focus_target():
     return last_target
 
 
-def send_char(ch):
-    h = focus_target()
+def send_char(ch, who):
+    h = focus_target(who)
     if ch == "\n":
-        return send_keys([0x0D])
+        return send_keys([0x0D], who)
     if ch == "\t":
-        return send_keys([0x09])
+        return send_keys([0x09], who)
     raw = ch.encode("utf-16-le")
     for i in range(0, len(raw), 2):
         post(h, 0x102, int.from_bytes(raw[i:i + 2], "little"), 1)
 
 
-def send_keys(vks):
+def send_keys(vks, who):
     """Press a shortcut in the target app only, without touching the real keyboard."""
-    h = focus_target()
+    h = focus_target(who)
+    acted(h)
     mods = [v for v in vks if v in (0x10, 0x11, 0x12)]
     if any(v in (0x5B, 0x5C) for v in vks):
         raise ValueError("Windows-key shortcuts cannot be sent to one app")
@@ -594,7 +675,7 @@ def do_drag(from_x, from_y, to_x, to_y):
 def do_type(text):
     for ch in text.replace("\r\n", "\n"):
         check()
-        send_char(ch)
+        send_char(ch, ai)
         time.sleep(0.008)
     return f"Typed {len(text)} characters"
 
@@ -602,7 +683,7 @@ def do_type(text):
 def do_keys(keys):
     for combo in keys.split():
         check()
-        send_keys(s._parse(combo))
+        send_keys(s._parse(combo), ai)
         time.sleep(0.04)
     return f"Pressed {keys}"
 
@@ -615,6 +696,81 @@ def do_scroll(direction, amount, x, y):
     return f"Scrolled {direction}"
 
 
+did = {"at": 0.0, "pid": 0}          # the last app that was clicked or typed into there
+first_seen = {}
+
+
+def acted(h):
+    did.update(at=time.time(), pid=thread_of(h)[1])
+
+
+class PROCESSENTRY32(ctypes.Structure):
+    _fields_ = [("dwSize", w.DWORD), ("a", w.DWORD), ("pid", w.DWORD), ("b", ctypes.c_size_t),
+                ("c", w.DWORD), ("d", w.DWORD), ("parent", w.DWORD), ("e", w.LONG),
+                ("f", w.DWORD), ("name", w.WCHAR * 260)]
+
+
+sig(s.kernel32, "CreateToolhelp32Snapshot", w.HANDLE, w.DWORD, w.DWORD)
+sig(s.kernel32, "Process32FirstW", w.BOOL, w.HANDLE, ctypes.POINTER(PROCESSENTRY32))
+sig(s.kernel32, "Process32NextW", w.BOOL, w.HANDLE, ctypes.POINTER(PROCESSENTRY32))
+
+
+def parent_of(pid):
+    snap = s.kernel32.CreateToolhelp32Snapshot(2, 0)
+    e = PROCESSENTRY32(dwSize=ctypes.sizeof(PROCESSENTRY32))
+    more = s.kernel32.Process32FirstW(snap, ctypes.byref(e))
+    found = 0
+    while more:
+        if e.pid == pid:
+            found = e.parent
+            break
+        more = s.kernel32.Process32NextW(snap, ctypes.byref(e))
+    s.kernel32.CloseHandle(snap)
+    return found
+
+
+def is_app_window(h):
+    """A normal window of an app, not a pop-up of Windows itself."""
+    if not title(h) or cloaked(h) or u.GetAncestor(h, 3) != h:
+        return False
+    l, t, r, b = rect(h)
+    owner = exe_of(h)
+    if r - l < 80 or b - t < 60 or owner == "claude.exe" or thread_of(h)[1] == os.getpid():
+        return False
+    if owner in ("explorer.exe", ""):
+        return cls(h) == "CabinetWClass"
+    return owner not in ("shellexperiencehost.exe", "searchapp.exe",
+                         "startmenuexperiencehost.exe")
+
+
+def user_browser(h):
+    """True for a browser window that was not opened for Claude."""
+    return exe_of(h) in browser_names() and thread_of(h)[1] not in browser_pids
+
+
+def follow():
+    """Opening a file or program from Claude's screen opens it there, not on the user's."""
+    now, tops = time.time(), top_windows()
+    if not first_seen:
+        first_seen.update({h: 0 for h in tops})
+    for h in [h for h in first_seen if not u.IsWindow(h)]:
+        del first_seen[h]
+    for h in tops:
+        born = first_seen.setdefault(h, now)
+        if not born or now - born > 5 or h in parked:
+            continue
+        pid = thread_of(h)[1]
+        if pid not in browser_pids and (
+                born - did["at"] > 8 or did["pid"] not in (pid, parent_of(pid))):
+            continue
+        if is_app_window(h) and not user_browser(h) and lock.acquire(blocking=False):
+            try:
+                adopt(h)
+            finally:
+                lock.release()
+            first_seen[h] = 0
+
+
 user_fronts = []          # windows the user had in front, newest last
 
 
@@ -623,6 +779,10 @@ def keep_focus():
     now = u.GetForegroundWindow()
     if not now:
         return
+    if driving.is_set():
+        if inside(now) or thread_of(now)[1] == os.getpid():
+            return
+        driving.clear()            # the user went back to another window
     if not inside(now):
         if now in user_fronts:
             user_fronts.remove(now)
@@ -647,17 +807,12 @@ def wait_new(before, launch, seconds=12, mine=None):
     while time.time() < end:
         time.sleep(0.04)
         for h in top_windows():
-            if h in before or not title(h) or cloaked(h) or u.GetAncestor(h, 3) != h:
-                continue
-            l, t, r, b = rect(h)
-            owner = exe_of(h)
-            if r - l < 80 or b - t < 60 or owner == "claude.exe" or (
+            if h in before or not is_app_window(h) or (
                     mine is not None and thread_of(h)[1] not in mine):
                 continue
-            # Skip Windows' own pop-ups, such as Alt+Tab, Start and notifications.
-            if owner in ("explorer.exe", "") and cls(h) != "CabinetWClass" or owner in (
-                    "shellexperiencehost.exe", "searchapp.exe", "startmenuexperiencehost.exe"):
-                continue
+            if mine is None and user_browser(h):
+                raise RuntimeError("That opened in the user's own browser. Use ai_browser for "
+                                   "websites")
             note = adopt(h)
             time.sleep(0.3)
             return note
@@ -665,15 +820,85 @@ def wait_new(before, launch, seconds=12, mine=None):
                        "list_windows and use ai_take")
 
 
-def do_open(target):
-    before = set(top_windows())
-    code = []
+PLACES = {"desktop": "shell:Desktop", "documents": "shell:Personal", "downloads": "shell:Downloads",
+          "pictures": "shell:My Pictures", "music": "shell:My Music", "videos": "shell:My Video",
+          "files": "shell:MyComputerFolder", "file explorer": "shell:MyComputerFolder",
+          "explorer": "shell:MyComputerFolder", "explorer.exe": "shell:MyComputerFolder",
+          "this pc": "shell:MyComputerFolder", "my computer": "shell:MyComputerFolder",
+          "recycle bin": "shell:RecycleBinFolder"}
+sig(shell, "SHGetFolderPathW", ctypes.c_long, w.HWND, ctypes.c_int, w.HANDLE, w.DWORD, w.LPWSTR)
 
-    def run():
-        code.append(shell.ShellExecuteW(None, "open", target, None, None, 4) or 0)
-        if code[0] <= 32:
-            s.open_item(target)
-    return wait_new(before, run)
+
+def opens_with(path):
+    """The program Windows uses for this kind of file."""
+    find = ctypes.WinDLL("shlwapi").AssocQueryStringW
+    find.argtypes = [w.DWORD, w.DWORD, w.LPCWSTR, w.LPCWSTR, w.LPWSTR, ctypes.POINTER(w.DWORD)]
+    out, n = ctypes.create_unicode_buffer(1024), w.DWORD(1024)
+    return "" if find(0, 2, path.suffix, None, out, ctypes.byref(n)) else out.value
+
+
+@functools.lru_cache(maxsize=1)
+def start_apps():
+    """Every app in the Start menu, Store apps included: name -> id."""
+    done = subprocess.run(
+        ["powershell.exe", "-NoProfile", "-Command", "[Console]::OutputEncoding="
+         "[Text.Encoding]::UTF8; Get-StartApps | ConvertTo-Json -Compress"],
+        capture_output=True, encoding="utf-8", errors="replace", timeout=20,
+        stdin=subprocess.DEVNULL, creationflags=0x08000000)
+    apps = json.loads(done.stdout or "[]")
+    return {a["Name"]: a["AppID"] for a in (apps if isinstance(apps, list) else [apps])}
+
+
+def do_apps(search):
+    names = sorted(n for n in start_apps() if search.lower() in n.lower())
+    return ", ".join(names) or "No app with that name"
+
+
+def do_open(target):
+    """Open a program, file, folder, place or website on Claude's screen."""
+    target = os.path.expandvars(target.strip().strip('"'))
+    low = target.lower()
+    known = {name.lower() for name in browsers()[0]} | {n.removesuffix(".exe") for n in browser_names()}
+    if low in known | browser_names() | {"browser", "web browser"}:
+        return do_browser("about:blank", low)
+    if low.startswith(("http://", "https://", "www.")):
+        return do_browser(target)
+    path = Path(target).expanduser()
+    before = set(top_windows())
+
+    def start(program, args=None):
+        if (shell.ShellExecuteW(None, "open", program, args, None, 4) or 0) <= 32:
+            raise RuntimeError(f"Windows could not open {target!r}")
+    if low in PLACES:
+        return wait_new(before, lambda: start("explorer.exe", f"/n,{PLACES[low]}"))
+    if path.is_absolute() and path.is_dir():
+        return wait_new(before, lambda: start("explorer.exe", f'/n,"{path}"'))
+    if path.is_absolute() and path.is_file():
+        if Path(opens_with(path)).name.lower() in browser_names():
+            return do_browser(path.as_uri())
+        return wait_new(before, lambda: start(str(path)), 20)
+    if path.is_absolute():
+        raise ValueError(f"{target} does not exist")
+    # A name: a program Windows knows, or anything in the Start menu.
+    if ":" in target:
+        return wait_new(before, lambda: start(target))
+    apps = start_apps()
+    match = [n for n in apps if n.lower() == low] or sorted(
+        (n for n in apps if low.removesuffix(".exe") in n.lower()), key=len)
+    if (shell.ShellExecuteW(None, "open", target, None, None, 4) or 0) > 32:
+        return wait_new(before, lambda: None, 20)
+    if not match:
+        raise ValueError(f"No app called {target!r}. Use ai_apps to list what is installed")
+    if match[0].lower() in known:
+        return do_browser("about:blank", match[0].lower())
+    return wait_new(before, lambda: start("explorer.exe", f"shell:AppsFolder\\{apps[match[0]]}"), 20)
+
+
+def do_take(id):
+    if u.IsWindow(id) and user_browser(id):
+        raise ValueError("That is the browser the user is browsing with, so leave it alone. Use "
+                         "ai_browser: it opens a separate one. Only the user can bring theirs over")
+    return adopt(id)
 
 
 DEFAULT = "Default browser"
@@ -731,11 +956,19 @@ def browsers():
     return found, default
 
 
-def do_browser(url):
-    if not url.startswith(("http://", "https://", "about:")):
+@functools.lru_cache(maxsize=1)
+def browser_names():
+    found, default = browsers()
+    return {Path(p).name.lower() for p in [*found.values(), default] if p}
+
+
+def do_browser(url, name=""):
+    if not url.startswith(("http://", "https://", "about:", "file:")):
         url = "https://" + url
     found, default = browsers()
-    exe = found.get(look["browser"]) or default or next(iter(found.values()), "")
+    asked = next((p for n, p in found.items() if name and name.removesuffix(".exe") in (
+        n.lower(), Path(p).stem.lower())), "")
+    exe = asked or found.get(look["browser"]) or default or next(iter(found.values()), "")
     if not exe:
         raise RuntimeError("No browser was found. The user can choose one in Edit > Settings")
     exe = Path(exe)
@@ -756,6 +989,15 @@ def do_browser(url):
         env = {**os.environ, "BROWSER553_DATA": str(profile)}
         browser_pids.add(subprocess.Popen(cmd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                           stderr=subprocess.DEVNULL).pid)
+    # Already open for Claude: the page becomes a new tab in that window.
+    mine = next((h for h in parked if thread_of(h)[1] in browser_pids
+                 and exe_of(h) == exe.name.lower()), None)
+    if mine:
+        cmd = [c for c in cmd if c not in ("--new-window", "-new-window")]
+        launch()
+        time.sleep(1.2)
+        u.SetWindowPos(mine, None, 0, 0, 0, 0, 0x13)
+        return f"Opened in a new tab of Claude's browser (id {mine})"
     try:
         # Only windows of browsers started here count, never the user's own browser windows.
         note = wait_new(set(top_windows()), launch, seconds=20, mine=browser_pids)
@@ -822,6 +1064,7 @@ def do_press(name, id, text):
     for pid, act in ((10000, "Invoke"), (10015, "Toggle"), (10010, "Select")):
         p = c.GetPattern(pid)
         if p:
+            acted(home)
             try:
                 getattr(p, act)()
             except Exception:
@@ -849,6 +1092,7 @@ def do_menu(path, id):
             ask_window(h, 0x117, child, i)       # lets the app fill it in
             menu = child
         elif depth == len(parts) - 1:
+            acted(h)
             post(h, 0x111, u.GetMenuItemID(menu, i))
             return f"Chose {path}"
         else:
@@ -980,19 +1224,19 @@ def do_release(id):
     return "Given back"
 
 
-COMMANDS = {"take": lambda id: adopt(id), "open": do_open, "browser": do_browser,
+COMMANDS = {"take": do_take, "apps": do_apps, "open": do_open, "browser": do_browser,
             "shot": do_shot, "click": do_click, "drag": do_drag, "type": do_type,
             "keys": do_keys, "scroll": do_scroll, "elements": do_elements,
             "press": do_press, "read": do_read, "menu": do_menu, "wait_for": do_wait_for, "release": do_release, "say": do_say, "listen": do_listen,
             "ask": lambda text: chat.ask(text, "ask"),
             "request": lambda text: chat.ask(text, "do"), "sync": lambda: ""}
-FREE = {"wait_for", "say", "listen", "ask", "request", "sync"}      # do not touch any window
+FREE = {"wait_for", "say", "listen", "ask", "request", "sync", "apps"}      # do not touch any window
 DOING = {"take": "moving a window", "open": "opening an app", "browser": "opening a website",
          "shot": "looking", "click": "clicking", "drag": "dragging", "type": "typing",
          "keys": "pressing keys", "scroll": "scrolling", "elements": "reading the window",
          "press": "pressing a button", "release": "tidying up", "listen": "listening to you",
          "ask": "waiting for your OK", "request": "waiting for your help", "say": "chatting",
-         "sync": "working on your screen",
+         "sync": "working on your screen", "apps": "looking for an app",
          "read": "reading", "menu": "using a menu", "wait_for": "waiting for something to load"}
 
 
@@ -1500,6 +1744,8 @@ class App:
         self.note, self.toast, self.toast_req = ("", 0.0), None, None
         self.jobs, self.mouse = queue.Queue(), Pointer()
         self.hidden, self.settings, self.tour = False, None, None
+        self.view, self.used, self.moving, self.spot = (W, H), 0.0, False, (0, 0, False)
+        self.locked_out = False
         self.frame, self.photo, self.scale, self.off = None, None, 1.0, (0, 0)
         self.shown = [float(cursor[0]), float(cursor[1])]
 
@@ -1578,8 +1824,10 @@ class App:
         tools.pack(fill="x", padx=14, pady=(10, 4))
         ctk.CTkLabel(tools, text="Claude's screen", font=(FONT, 15, "bold"),
                      text_color=INK).pack(side="left", padx=6)
-        Puff(tools, "Give windows back", LILAC, lambda: self.jobs.put((release,)),
+        Puff(tools, "Give windows back", LILAC, lambda: self.later(release),
              height=32).pack(side="right", padx=4)
+        self.opener = Puff(tools, "Open", BLUE, self.open_menu, height=32)
+        self.opener.pack(side="right", padx=4)
         self.bring = Puff(tools, "Bring a window", LILAC, self.pick, height=32)
         self.bring.pack(side="right", padx=4)
         speed = ctk.CTkSlider(tools, from_=0.5, to=4, width=100, progress_color=SKY,
@@ -1602,7 +1850,8 @@ class App:
         for n, b in ((1, "left"), (2, "middle"), (3, "right")):
             c.bind(f"<ButtonPress-{n}>", lambda e, b=b: self.press(e, b))
             c.bind(f"<ButtonRelease-{n}>", lambda e: self.pointer(self.mouse.up, e))
-            c.bind(f"<B{n}-Motion>", lambda e: self.pointer(self.mouse.move, e))
+            c.bind(f"<B{n}-Motion>", lambda e: self.on_motion(e, True))
+        c.bind("<Motion>", lambda e: self.on_motion(e, False))
         c.bind("<MouseWheel>", self.on_wheel)
         c.bind("<Key>", self.on_key)
         r.protocol("WM_DELETE_WINDOW", self.close)
@@ -1611,6 +1860,7 @@ class App:
         if not look["tour_done"] and "--quiet" not in sys.argv:
             self.show_tour()
         self.hwnd = r.winfo_id()
+        self.frame_hwnd = u.GetAncestor(self.hwnd, 2)
         threading.Thread(target=self.user_loop, daemon=True).start()
         threading.Thread(target=self.capture_loop, daemon=True).start()
         self.tick()
@@ -1695,6 +1945,8 @@ class App:
             self.drop = None
 
     def click_away(self, e):
+        if e.widget is not self.canvas:
+            self.take_back()
         if self.drop:
             w_ = str(e.widget)
             if not w_.startswith((str(self.drop), str(self.drop.under))):
@@ -1721,6 +1973,25 @@ class App:
         else:
             self.banner.pack_forget()
 
+    def open_menu(self):
+        import tkinter.filedialog as ask
+
+        def choose(fn):
+            path = fn(parent=self.root)
+            if path:
+                self.later(do_open, os.path.normpath(path))
+        self.dropdown(self.opener, [
+            ("Browser for Claude", lambda: self.later(do_open, "browser")),
+            ("Files", lambda: self.later(do_open, "files")),
+            ("Choose a file or program...", lambda: choose(ask.askopenfilename)),
+            ("Choose a folder...", lambda: choose(ask.askdirectory))])
+
+    def own_browser(self, h):
+        self.dropdown(self.bring, [
+            ("This is the browser you are using now.", None),
+            ("Open a separate browser for Claude instead", lambda: self.later(do_open, "browser")),
+            ("Hand over my own browser window", lambda: self.later(adopt, h))])
+
     def pick(self):
         items = []
         for x in s._windows():
@@ -1728,7 +1999,10 @@ class App:
             if h in parked or cloaked(h) or cls(h) in ("Progman", "WorkerW", "Shell_TrayWnd") \
                     or exe_of(h) == "claude.exe" or thread_of(h)[1] == os.getpid():
                 continue
-            items.append((x["title"][:60], lambda h=h: self.jobs.put((adopt, h))))
+            if user_browser(h):
+                items.append((x["title"][:44] + "  (your browser)", lambda h=h: self.own_browser(h)))
+            else:
+                items.append((x["title"][:60], lambda h=h: self.later(adopt, h)))
         self.dropdown(self.bring, items[:14] or [("No other windows are open", None)])
 
     def send(self):
@@ -1767,9 +2041,57 @@ class App:
         self.jobs.put((fn, *self.point(e)))
 
     def press(self, e, button):
-        self.canvas.focus_set()
         mods = (8 if e.state & 4 else 0) | (4 if e.state & 1 else 0)
-        self.jobs.put((self.mouse.down, *self.point(e), button, mods))
+        self.jobs.put((self.click, *self.point(e), button, mods))
+
+    def click(self, x, y, button, mods):
+        """The user clicks on Claude's screen. That app then gets the real keyboard, so typing,
+        paste, shortcuts and every language work as usual."""
+        self.used = time.time()
+        self.mouse.down(x, y, button, mods)
+        top = window_at(x, y)
+        if not top or cls(top) == "#32768":
+            return
+        front = u.GetForegroundWindow()
+        if front != top and (driving.is_set() or thread_of(front)[1] == os.getpid()):
+            driving.set()
+            self.no_activate(True)
+            u.SetForegroundWindow(top)
+
+    def no_activate(self, on):
+        """While the user works on Claude's screen, clicks here must not take the keyboard back."""
+        style = u.GetWindowLongW(self.frame_hwnd, -20)
+        u.SetWindowLongW(self.frame_hwnd, -20, style | 0x8000000 if on else style & ~0x8000000)
+        self.locked_out = on
+
+    def take_back(self):
+        """A click anywhere else in the app: chat and buttons need the keyboard again."""
+        driving.clear()
+        if self.locked_out:
+            self.no_activate(False)
+            u.SetForegroundWindow(self.frame_hwnd)
+
+    def on_motion(self, e, held):
+        self.spot = (*self.point(e), held)
+        if not self.moving:                    # only the newest position matters
+            self.moving = True
+            self.jobs.put((self.moved,))
+
+    def moved(self):
+        self.moving = False
+        x, y, held = self.spot
+        self.used = time.time()
+        (self.mouse.move if held else self.mouse.hover)(x, y)
+
+    def later(self, fn, *args):
+        """Slow work, such as opening an app, next to the user's clicks instead of before them."""
+        def run():
+            try:
+                with lock:
+                    fn(*args)
+            except Exception as err:
+                self.note = (str(err), time.time())
+        threading.Thread(target=run, daemon=True).start()
 
     def on_wheel(self, e):
         self.jobs.put((wheel, *self.point(e), "up" if e.delta > 0 else "down",
@@ -1780,22 +2102,22 @@ class App:
             return "break"
         ctrl, alt = e.state & 4, e.state & 0x20000
         if e.char and e.char.isprintable() and (not (ctrl or alt) or (ctrl and alt)):
-            self.jobs.put((send_char, e.char))
+            self.jobs.put((send_char, e.char, self.mouse))
         else:
             mods = [v for on, v in ((ctrl, 0x11), (alt, 0x12), (e.state & 1, 0x10)) if on]
-            self.jobs.put((send_keys, mods + [e.keycode]))
+            self.jobs.put((send_keys, mods + [e.keycode], self.mouse))
         return "break"
 
     def user_loop(self):
         while True:
             fn, *args = self.jobs.get()
             try:
-                with lock:
-                    fn(*args)
+                fn(*args)              # never waits for Claude
             except Exception as err:
                 self.note = (str(err), time.time())
 
     def capture_loop(self):
+        turn, old, live = 0, None, Live()
         while True:
             start = time.time()
             # Windows can lose the window's timer message, which would leave the app asleep until
@@ -1805,15 +2127,25 @@ class App:
                 for h in [h for h in list(parked) if not u.IsWindow(h)]:
                     parked.pop(h, None)
                     save_parked()
-                pull_popups()
+                turn += 1
+                if turn % 3 == 0 or not parked:
+                    pull_popups()
+                    follow()
                 keep_focus()
+                if self.locked_out and not driving.is_set():
+                    self.no_activate(False)
                 if not self.hidden:
-                    self.frame = compose(False)
+                    size = self.view
+                    raw = live.picture(size)
+                    if raw != old:             # unchanged pictures cost nothing more
+                        old = raw
+                        self.frame = Image.frombuffer("RGB", size, raw, "raw", "BGRX", 0, 1)
             except Exception as err:
                 self.note = (str(err), time.time())
-            # Rest more when there is nothing to show, to stay light on the PC.
-            pause = 0.09 if parked and not self.hidden else 0.3
-            time.sleep(max(0.03, pause - (time.time() - start)))
+            # Quick while someone is working there, slower otherwise to stay light on the PC.
+            active = time.time() - self.used < 3 or time.time() < busy["until"]
+            pause = 0.3 if self.hidden or not parked else 0.033 if active else 0.1
+            time.sleep(max(0.004, pause - (time.time() - start)))
 
     # -------- animation, about 40 times a second
     def tick(self):
@@ -1827,14 +2159,17 @@ class App:
     def paint(self):
         c, now = self.canvas, time.time()
         self.hidden = self.root.state() == "iconic"
+        cw, ch = max(c.winfo_width(), 50), max(c.winfo_height(), 50)
+        self.scale = min(cw / W, ch / H)
+        self.view = max(1, int(W * self.scale)), max(1, int(H * self.scale))
+        self.off = (cw - self.view[0]) // 2, (ch - self.view[1]) // 2
         frame, self.frame = self.frame, None
         if frame:
-            cw, ch = max(c.winfo_width(), 50), max(c.winfo_height(), 50)
-            self.scale = min(cw / W, ch / H)
-            size = int(W * self.scale), int(H * self.scale)
-            self.off = (cw - size[0]) // 2, (ch - size[1]) // 2
-            self.photo = ImageTk.PhotoImage(frame.resize(size, Image.BILINEAR))
-            c.itemconfig(self.item, image=self.photo)
+            if self.photo and (self.photo.width(), self.photo.height()) == frame.size:
+                self.photo.paste(frame)
+            else:
+                self.photo = ImageTk.PhotoImage(frame)
+                c.itemconfig(self.item, image=self.photo)
             c.coords(self.item, *self.off)
             c.coords(self.hint, cw // 2, ch // 2)
             c.itemconfig(self.hint, state="hidden" if parked else "normal")

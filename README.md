@@ -7,7 +7,8 @@ Let Claude control your Windows PC with **its own mouse, on its own screen**, wh
 ## What it does
 
 - **A separate mouse.** Claude has its own glowing cursor that moves in smooth, natural curves. Your mouse and keyboard stay free.
-- **A separate screen.** Apps and websites that Claude uses open in a live view. You can click and type there too.
+- **A separate screen.** Apps and websites that Claude uses open in a live view. You can click, type and paste there too, with your real keyboard.
+- **Opens anything.** Programs, Store apps, files and folders open on Claude's screen, and so does whatever is opened from them.
 - **Works with minimized apps.** Bring any open or minimized window to Claude's screen, and give it back when you are done.
 - **Chat while it works.** Write to Claude at any time. It reads your message at its next step.
 - **Requests that wait for you.** When Claude needs permission or help, such as signing in, a request appears on your screen and stays until you answer. Open the note under the buttons to answer "yes, but..." or "no, but...".
@@ -23,7 +24,7 @@ Let Claude control your Windows PC with **its own mouse, on its own screen**, wh
 
 Many AI tools drive a tiny or hidden browser. Tandem553 uses a normal, full-size one on purpose, so the AI works in an environment **you can see, understand and edit**. You see the same page Claude sees, and you can take over at any point.
 
-It starts with your default browser, using a separate profile, so Claude does not get your tabs or sign-ins unless you sign in there.
+It starts with your default browser, using a separate profile, so Claude does not get your tabs or sign-ins unless you sign in there. Claude cannot take the browser you are using; only you can hand it over.
 
 ## Install
 
@@ -46,7 +47,7 @@ You need Windows 10 or 11 and [Python 3.10 or newer](https://www.python.org/down
 
 | On Claude's own screen | |
 |---|---|
-| `ai_open` `ai_browser` `ai_take` `ai_release` | Open apps and websites, bring windows over, give them back |
+| `ai_open` `ai_apps` `ai_browser` `ai_take` `ai_release` | Open apps, files, folders and websites, bring windows over, give them back |
 | `ai_screenshot` `ai_read` `ai_elements` `ai_wait_for` | See the screen, read text, find buttons, wait for something |
 | `ai_click` `ai_drag` `ai_scroll` `ai_type` `ai_keys` | Mouse and keyboard |
 | `ai_press` `ai_menu` | Press a button or choose a menu item by name |

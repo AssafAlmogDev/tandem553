@@ -610,8 +610,17 @@ def _screen(cmd, **args):
 
 @mcp.tool()
 def ai_open(target: str) -> str:
-    """Open an app, file or shortcut on Claude's own screen, away from the user's."""
+    """Open any program, file or folder on Claude's own screen, away from the user's.
+
+    Examples: "notepad", "Calculator", "files", "downloads", "C:\\\\Users", "D:\\\\report.docx".
+    """
     return _screen("open", target=target)
+
+
+@mcp.tool()
+def ai_apps(search: str = "") -> str:
+    """List installed apps that ai_open can open, by name."""
+    return _screen("apps", search=search)
 
 
 @mcp.tool()
@@ -758,7 +767,9 @@ Add an action and its name=value options after it.
 
 You have your own screen, with your own blue mouse. Work there, so my mouse and keyboard stay free:
   ai_open target=notepad then ai_screenshot
-  ai_browser url=https://example.com then wait seconds=2 then ai_screenshot
+  ai_open target=downloads         (any program, file or folder; "files" opens File Explorer)
+  ai_apps search=photo             (finds installed apps by name)
+  ai_browser url=https://example.com then wait seconds=2 then ai_screenshot   (your own browser; never use mine)
   ai_take id=12345        (moves an open or minimized window of mine there; get ids from list_windows)
   ai_click x=500 y=300    ai_click x=500 y=300 button=right    ai_scroll x=500 y=300 direction=down
   ai_type text="hello world" then ai_keys keys=enter

@@ -1,9 +1,11 @@
 Tandem553 lets Claude control your Windows PC with its own mouse, on its own live screen, while you keep working.
 
 **New in this version**
-- AFK mode: every question from Claude is allowed automatically while you are away
-- A note under each request, to answer "yes, but..." or "no, but..."
-- Fixed a message in the tour that ran past its bubble
+- Clicking and typing on Claude's screen yourself is much faster, and no longer waits for Claude
+- Paste, shortcuts and every keyboard language work there, because the app you click gets your real keyboard
+- Programs, Store apps, files and folders open on Claude's screen, including what is opened from them
+- Claude can no longer take the browser you are using. It opens a separate one
+- A new Open button for a browser, files and folders
 
 **Install:** you need Windows 10 or 11 and [Python 3.10 or newer](https://www.python.org/downloads/). Download the `tandem553` ZIP below, unzip it, and open **Tandem553.bat**. The first start installs what it needs and shows a short tour.
 
